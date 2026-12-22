@@ -341,6 +341,7 @@ def _result_for(job_id: str, meta: dict, on_screen_caption: str, posting_caption
         "post": (meta or {}).get("post") or {},
         "cover_ms": (meta or {}).get("cover_ms"),
         "finished_edit": bool((meta or {}).get("finished_edit")),
+        "overlay": (meta or {}).get("overlay") or None,
         "warnings": (meta or {}).get("warnings") or [],
         "watermark": ({"pos": (meta.get("wm") or {}).get("pos", "right"),
                        "url": f"{base_url}/files/{(meta.get('wm') or {}).get('file')}"}
@@ -536,6 +537,54 @@ def _claim_watermark(job_id: str, token: str, pos: str, meta: dict) -> dict:
     return {**meta, "wm": {"file": fn, "pos": pos if pos in render.WM_POSITIONS else "right"}}
 
 
+def _json_obj(v) -> dict:
+    if isinstance(v, dict):
+        return v
+    try:
+        o = json.loads(v or "{}")
+        return o if isinstance(o, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _ov_files(oid: str):
+    return os.path.join(DOWNLOAD_DIR, f"ov_{oid}.mov"), os.path.join(DOWNLOAD_DIR, f"ov_{oid}.m4a")
+
+
+def _ov_resolve(oid: str):
+    """(video_path, audio_path or None, meta) for a ready overlay, pulling files back from storage if needed."""
+    row = db.overlay_get(oid)
+    if not row or row.get("status") != "ready":
+        return None
+    v, a = _ov_files(oid)
+    if not os.path.exists(v):
+        storage.fetch_to(v, os.path.basename(v))
+    if not os.path.exists(v):
+        return None
+    if (row.get("meta") or {}).get("has_audio") and not os.path.exists(a):
+        storage.fetch_to(a, os.path.basename(a))
+    return v, (a if os.path.exists(a) else None), row["meta"]
+
+
+def _overlay_pass(path: str, meta: dict, progress_cb=None):
+    """Burns the campaign overlay video (if this edit has one) into the finished file, in place.
+    Runs last, after trim/polish, so 'starts at 3s' means 3s of the video people actually see."""
+    ov = (meta or {}).get("overlay")
+    if not ov or not ov.get("id"):
+        return
+    got = _ov_resolve(ov["id"])
+    if not got:
+        raise RuntimeError("The campaign's overlay video is missing -- upload it again in Campaigns.")
+    v, a, m = got
+    tmp = path + ".ov.mp4"
+    try:
+        render.apply_overlay(path, tmp, v, a, m, ov.get("cfg") or {}, progress_cb)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 def _run_pipeline(job_id: str, final_source_path: str, meta: dict, pre_speech: dict = None):
     """Shared steps once a source video is on disk, regardless of whether it
     got there via download or direct upload: transcribe -> caption -> render
@@ -565,6 +614,8 @@ def _run_pipeline(job_id: str, final_source_path: str, meta: dict, pre_speech: d
             if not _wm_token and _camp.get("wm_token"):
                 _wm_token, _wm_pos = _camp["wm_token"], _camp.get("wm_pos") or "right"
             meta = {**meta, "campaign_id": _cid}
+            if _camp.get("overlay_id"):
+                meta["overlay"] = {"id": _camp["overlay_id"], "cfg": render.clean_overlay_cfg(_json_obj(_camp.get("overlay_cfg")))}
             if (_camp.get("brief") or "").strip():
                 meta["campaign_brief"] = _camp["brief"].strip()[:1500]
         meta = _claim_watermark(job_id, _wm_token, _wm_pos, meta)
@@ -629,6 +680,7 @@ def _run_pipeline(job_id: str, final_source_path: str, meta: dict, pre_speech: d
             caption_adj=(meta or {}).get("caption_adj"),
         )
         _post_process(output_path, (meta or {}).get("post"))
+        _overlay_pass(output_path, meta)
         with JOBS_LOCK:
             _record_stage_duration("rendering", time.time() - JOBS[job_id].get("_stage_started_at", time.time()))
 
@@ -728,6 +780,7 @@ def _render_with_caption(job_id: str, on_screen_caption: str, posting_caption: s
         caption_adj=(meta or {}).get("caption_adj"),
     )
     _post_process(output_path, (meta or {}).get("post"))
+    _overlay_pass(output_path, meta)
     with JOBS_LOCK:
         _record_stage_duration("rendering", time.time() - JOBS[job_id].get("_stage_started_at", time.time()))
 
@@ -2458,7 +2511,7 @@ def get_history(entry_id: str):
         "publish_results": e.get("publish_results") or {},
         "meta": {"angle": (e.get("meta") or {}).get("angle", "")},
         **{k: v for k, v in _result_for(str(e["id"]), e.get("meta") or {}, "", "").items()
-           if k in ("cues", "captions_on", "watermark", "paid_promo", "captions_style", "credit", "campaign_id", "post", "cover_ms", "campaign_brief", "crop", "video_read", "finished_edit", "warnings", "caption_adj", "staged_url")},
+           if k in ("cues", "captions_on", "watermark", "paid_promo", "captions_style", "credit", "campaign_id", "post", "cover_ms", "campaign_brief", "crop", "video_read", "finished_edit", "overlay", "warnings", "caption_adj", "staged_url")},
     }
 
 
@@ -4511,10 +4564,35 @@ class CampaignModel(BaseModel):
     hashtags: str = ""
     wm_token: str = ""
     wm_pos: str = "right"
+    overlay_id: str = ""
+    overlay_cfg: dict = {}
+    rules: dict = {}
+
+
+DEFAULT_RULES = {"min_duration": 0, "overlay_start": None, "no_collab": False, "source_max_age_hours": 0,
+                 "block_topics": False, "reminders": [], "notes": ""}
+
+
+def _clean_rules(r) -> dict:
+    r = r if isinstance(r, dict) else {}
+    out = dict(DEFAULT_RULES)
+    try:
+        out["min_duration"] = max(0.0, min(600.0, float(r.get("min_duration") or 0)))
+        out["source_max_age_hours"] = max(0.0, min(720.0, float(r.get("source_max_age_hours") or 0)))
+        out["overlay_start"] = None if r.get("overlay_start") in (None, "") else max(0.0, min(60.0, float(r["overlay_start"])))
+    except (TypeError, ValueError):
+        pass
+    out["no_collab"] = bool(r.get("no_collab"))
+    out["block_topics"] = bool(r.get("block_topics"))
+    out["reminders"] = [str(x)[:200] for x in (r.get("reminders") or []) if str(x).strip()][:20]
+    out["notes"] = str(r.get("notes") or "")[:2000]
+    return out
 
 
 def _camp_public(c, with_share=True):
-    out = {k: c.get(k) for k in ("id", "name", "sponsor", "brief", "hashtags", "wm_token", "wm_pos", "posts")}
+    out = {k: c.get(k) for k in ("id", "name", "sponsor", "brief", "hashtags", "wm_token", "wm_pos", "posts", "overlay_id")}
+    out["overlay_cfg"] = render.clean_overlay_cfg(_json_obj(c.get("overlay_cfg"))) if c.get("overlay_id") else None
+    out["rules"] = _clean_rules(_json_obj(c.get("rules")))
     if with_share:
         out["share_token"] = c.get("share_token")
     return out
@@ -4543,7 +4621,10 @@ def campaigns_list():
 def _camp_fields(req: CampaignModel) -> dict:
     return dict(name=req.name.strip()[:100], sponsor=req.sponsor[:100], brief=req.brief[:4000], hashtags=req.hashtags[:500],
                 wm_token=req.wm_token if _HEX.match(req.wm_token or "") else "",
-                wm_pos=req.wm_pos if req.wm_pos in render.WM_POSITIONS else "right")
+                wm_pos=req.wm_pos if req.wm_pos in render.WM_POSITIONS else "right",
+                overlay_id=req.overlay_id if _HEX.match(req.overlay_id or "") else "",
+                overlay_cfg=json.dumps(render.clean_overlay_cfg(req.overlay_cfg)) if _HEX.match(req.overlay_id or "") else "",
+                rules=json.dumps(_clean_rules(req.rules)))
 
 
 @app.post("/api/campaigns")
@@ -4628,6 +4709,314 @@ def job_set_campaign(job_id: str, req: JobCampaign):
     except Exception as e:
         print(f"CAMPAIGN SAVE FAILED: {e}", flush=True)
     return {"platform_posts": posts, "campaign": _camp_public(c) if c else None}
+
+
+# --- Campaign overlay videos ------------------------------------------------------
+# A sponsor's clip (e.g. an iPhone-notification pop-up) that is burned into the finished edit:
+# starts at a set second, then stays up for the rest of the video.
+
+def _ov_public(r):
+    m = r.get("meta") or {}
+    return {"id": r["id"], "name": r.get("name") or "Overlay", "status": r.get("status"), "error": r.get("error") or "",
+            "dur": m.get("dur"), "has_audio": bool(m.get("has_audio")), "has_alpha": bool(m.get("has_alpha")),
+            "loops": bool(m.get("loop_start") is not None and m.get("loop_end"))}
+
+
+def _prepare_overlay_bg(oid: str, name: str, src: str):
+    try:
+        v, a = _ov_files(oid)
+        meta = render.prepare_overlay(src, v, a)
+        storage.upload_file(v, os.path.basename(v))
+        if meta.get("has_audio"):
+            storage.upload_file(a, os.path.basename(a))
+        db.overlay_save(oid, name, "ready", meta)
+    except Exception as e:
+        print("OVERLAY PREPARE FAILED:", traceback.format_exc(), flush=True)
+        db.overlay_save(oid, name, "error", {}, str(e)[:300])
+    finally:
+        try:
+            os.remove(src)
+        except OSError:
+            pass
+
+
+@app.get("/api/overlays")
+def overlays_list():
+    return {"items": [_ov_public(r) for r in db.overlay_list()]}
+
+
+@app.post("/api/overlays/upload")
+async def overlays_upload(file: UploadFile = File(...), name: str = Form("")):
+    oid = uuid.uuid4().hex
+    src = os.path.join(DOWNLOAD_DIR, f"ovsrc_{oid}")
+    size = 0
+    with open(src, "wb") as f:
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > 400 * 1024 * 1024:
+                f.close()
+                os.remove(src)
+                raise HTTPException(status_code=400, detail="That file is over 400MB.")
+            f.write(chunk)
+    await file.close()
+    nm = (name or os.path.splitext(file.filename or "Overlay")[0]).strip()[:80] or "Overlay"
+    db.overlay_save(oid, nm, "processing")
+    threading.Thread(target=_prepare_overlay_bg, args=(oid, nm, src), daemon=True).start()
+    return {"id": oid}
+
+
+class OverlayFromKey(BaseModel):
+    key: str
+    filename: str = ""
+    name: str = ""
+
+
+@app.post("/api/overlays/from-key")
+def overlays_from_key(req: OverlayFromKey):
+    if not req.key.startswith("uploads/") or ".." in req.key:
+        raise HTTPException(status_code=400, detail="Bad key.")
+    oid = uuid.uuid4().hex
+    src = os.path.join(DOWNLOAD_DIR, f"ovsrc_{oid}")
+    nm = (req.name or os.path.splitext(req.filename or "Overlay")[0]).strip()[:80] or "Overlay"
+    db.overlay_save(oid, nm, "processing")
+
+    def _run():
+        try:
+            _pull_upload(req.key, src)
+        except Exception as e:
+            db.overlay_save(oid, nm, "error", {}, f"Couldn't fetch the upload: {e}"[:300])
+            return
+        _prepare_overlay_bg(oid, nm, src)
+    threading.Thread(target=_run, daemon=True).start()
+    return {"id": oid}
+
+
+@app.get("/api/overlays/{oid}")
+def overlays_get(oid: str):
+    r = db.overlay_get(oid) if _HEX.match(oid or "") else None
+    if not r:
+        raise HTTPException(status_code=404, detail="Unknown overlay.")
+    return _ov_public(r)
+
+
+@app.delete("/api/overlays/{oid}")
+def overlays_delete(oid: str):
+    if not _HEX.match(oid or ""):
+        raise HTTPException(status_code=400, detail="Bad id.")
+    db.overlay_delete(oid)
+    for p in _ov_files(oid):
+        try:
+            os.remove(p)
+            storage.delete_key(os.path.basename(p))
+        except Exception:
+            pass
+    return {"ok": True}
+
+
+class OverlayPreview(BaseModel):
+    cfg: dict = {}
+
+
+@app.post("/api/overlays/{oid}/preview")
+def overlays_preview(oid: str, req: OverlayPreview):
+    """A 14-second sample on the real page layout so placement/timing can be checked before use."""
+    got = _ov_resolve(oid) if _HEX.match(oid or "") else None
+    if not got:
+        raise HTTPException(status_code=404, detail="That overlay isn't ready yet.")
+    v, a, m = got
+    fn = f"ovprev_{oid}_{uuid.uuid4().hex[:6]}.mp4"
+    out = os.path.join(DOWNLOAD_DIR, fn)
+    try:
+        render.render_overlay_preview(out, v, a, m, render.clean_overlay_cfg(req.cfg))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail="Couldn't build the preview: " + str(e)[-200:])
+    try:
+        storage.upload_file(out, fn)
+    except Exception:
+        pass
+    _cleanup_later(out, delay=KEEP_ALIVE_SECONDS)
+    base_url = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
+    return {"url": f"{base_url}/files/{fn}"}
+
+
+class JobOverlay(BaseModel):
+    campaign_id: str = ""
+    overlay_id: str = ""
+    cfg: dict = {}
+    remove: bool = False
+
+
+def _run_overlay_finished(job_id: str):
+    """Edits that were uploaded already finished have no staged/source file to re-render from, so the overlay is
+    laid over a kept copy of the untouched upload ({id}_base.mp4). That also makes it removable/changeable later."""
+    try:
+        with JOBS_LOCK:
+            job = JOBS.get(job_id) or {}
+            meta = dict(job.get("meta") or {})
+        final = os.path.join(DOWNLOAD_DIR, f"{job_id}_final.mp4")
+        base = os.path.join(DOWNLOAD_DIR, f"{job_id}_base.mp4")
+        have_base = os.path.exists(base) or storage.fetch_to(base, os.path.basename(base))
+        if not have_base:
+            if not (os.path.exists(final) or storage.fetch_to(final, os.path.basename(final))):
+                raise RuntimeError("The video file has expired, so the overlay can't be added -- upload it again.")
+            shutil.copyfile(final, base)
+            try:
+                storage.upload_file(base, os.path.basename(base))
+            except Exception as _e:
+                print(f"BASE UPLOAD FAILED ({job_id}): {_e}", flush=True)
+        _set_stage(job_id, "rendering", 0.1)
+        ov = meta.get("overlay")
+        if ov and ov.get("id"):
+            got = _ov_resolve(ov["id"])
+            if not got:
+                raise RuntimeError("The campaign's overlay video is missing -- upload it again in Campaigns.")
+            v, a, m = got
+            tmp = final + ".ov.mp4"
+            try:
+                render.apply_overlay(base, tmp, v, a, m, ov.get("cfg") or {}, lambda f: _set_stage(job_id, "rendering", 0.1 + 0.85 * f))
+                os.replace(tmp, final)
+            finally:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+        else:
+            shutil.copyfile(base, final)
+        storage.upload_file(final, os.path.basename(final))
+        _cleanup_later(final, delay=KEEP_ALIVE_SECONDS)
+        _set_job(job_id, stage="done", stage_label="Done", progress=1.0, status="done", eta_seconds=0,
+                 result=_result_for(job_id, meta, job.get("on_screen_caption", ""), job.get("posting_caption", ""), job.get("platform_posts")))
+    except Exception as e:
+        print("OVERLAY (FINISHED EDIT) FAILED:", traceback.format_exc(), flush=True)
+        _set_job(job_id, stage="error", stage_label="Error", status="error", error=str(e))
+
+
+@app.post("/jobs/{job_id}/overlay")
+def job_set_overlay(job_id: str, req: JobOverlay):
+    """Adds (or swaps/removes) a campaign overlay on an edit that already exists -- including one you finished
+    yourself and uploaded. Also files the edit under the campaign and adds its hashtags."""
+    with JOBS_LOCK:
+        loaded = job_id in JOBS
+    if not loaded:
+        reopen_history(job_id)
+    camp = db.camp_get(req.campaign_id) if req.campaign_id else None
+    if req.campaign_id and not camp:
+        raise HTTPException(status_code=404, detail="Unknown campaign.")
+    ov = None
+    if not req.remove:
+        oid = req.overlay_id or (camp or {}).get("overlay_id") or ""
+        row = db.overlay_get(oid) if _HEX.match(oid or "") else None
+        if not row or row.get("status") != "ready":
+            raise HTTPException(status_code=400, detail="This campaign has no overlay video ready yet. Add one in Campaigns.")
+        cfg = render.clean_overlay_cfg(req.cfg or _json_obj((camp or {}).get("overlay_cfg")))
+        ov = {"id": oid, "cfg": cfg}
+    if camp:
+        job_set_campaign(job_id, JobCampaign(campaign_id=req.campaign_id))
+    job = _begin_rerender(job_id, "Removing the campaign overlay" if req.remove else "Adding the campaign overlay")
+    with JOBS_LOCK:
+        m = dict(job.get("meta") or {})
+        if ov:
+            m["overlay"] = ov
+        else:
+            m.pop("overlay", None)
+        job["meta"] = m
+        finished = bool(m.get("finished_edit"))
+    try:
+        db.update_history_meta(job_id, m)
+    except Exception as e:
+        print(f"OVERLAY META SAVE FAILED: {e}", flush=True)
+    if finished:
+        threading.Thread(target=_run_overlay_finished, args=(job_id,), daemon=True).start()
+    else:
+        threading.Thread(target=_run_set_on_screen_caption, args=(job_id, job.get("on_screen_caption", "")), daemon=True).start()
+    return {"ok": True}
+
+
+_TOPIC_WORDS = {
+    "violence / gore": ("kill", "murder", "stab", "shot dead", "blood", "gore", "beheading", "corpse", "fight", "punch", "assault", "attack"),
+    "guns": ("gun", "rifle", "pistol", "firearm", "shooting", "shotgun", "gunman"),
+    "police": ("police", "cop ", "cops", "officer", "arrest", "bodycam", "body cam", "taser", "cctv"),
+    "minors / under 18": ("child", "kid ", "kids", "toddler", "baby", "schoolboy", "schoolgirl", "teenager", "teen ", "minor", "year-old", "year old"),
+}
+
+
+@app.get("/jobs/{job_id}/campaign-check")
+def job_campaign_check(job_id: str):
+    """Checks this edit against its campaign's rules. What can be measured is measured; what only a person can
+    judge (audience mix, engagement, footage) is listed as a reminder rather than guessed."""
+    with JOBS_LOCK:
+        loaded = job_id in JOBS
+    if not loaded:
+        reopen_history(job_id)
+    with JOBS_LOCK:
+        job = dict(JOBS.get(job_id) or {})
+    meta = job.get("meta") or {}
+    c = db.camp_get(meta.get("campaign_id")) if meta.get("campaign_id") else None
+    if not c:
+        return {"campaign": None, "items": []}
+    rules = _clean_rules(_json_obj(c.get("rules")))
+    items = []
+
+    def add(key, label, status, detail=""):
+        items.append({"key": key, "label": label, "status": status, "detail": detail})
+
+    final = os.path.join(DOWNLOAD_DIR, f"{job_id}_final.mp4")
+    if not os.path.exists(final):
+        storage.fetch_to(final, os.path.basename(final))
+    dur = render._probe_duration(final) if os.path.exists(final) else None
+
+    if c.get("overlay_id"):
+        ov = meta.get("overlay")
+        if not ov or ov.get("id") != c.get("overlay_id"):
+            add("overlay", "Campaign overlay is on the video", "fail", "Not added yet. Press \"Add campaign overlay\".")
+        else:
+            cfg = render.clean_overlay_cfg(ov.get("cfg"))
+            row = db.overlay_get(ov["id"]) or {}
+            om = row.get("meta") or {}
+            add("overlay", "Campaign overlay is on the video", "pass", f"Starts at {cfg['start']:g}s.")
+            if rules["overlay_start"] is not None:
+                ok = abs(cfg["start"] - rules["overlay_start"]) <= 0.05
+                add("start", f"Overlay appears at the {rules['overlay_start']:g}-second mark", "pass" if ok else "fail",
+                    "" if ok else f"It starts at {cfg['start']:g}s.")
+            covers = cfg["loop"] or (om.get("dur") and dur and cfg["start"] + om["dur"] >= dur - 0.2)
+            add("full", "Overlay stays visible until the end", "pass" if covers else "fail",
+                "" if covers else "It plays once and then disappears. Turn on \"Keep it on screen until the end\".")
+            if dur and cfg["start"] >= dur:
+                add("start_late", "Video is long enough for the overlay", "fail", f"The video is only {dur:.1f}s long.")
+            w, x, y = render.overlay_geometry(om, cfg) if om else (0, 0, 0)
+            ypct = y / render.CANVAS_H * 100
+            central = abs((x + w / 2) - render.CANVAS_W / 2) <= 24
+            good = central and 8 <= ypct <= 32
+            add("place", "Overlay is central and near the top (not too high)", "pass" if good else "warn",
+                f"Centred: {'yes' if central else 'no'}. Sits {ypct:.0f}% down from the top of the screen." + ("" if good else " Aim for roughly 10-30%."))
+    if rules["min_duration"]:
+        if dur is None:
+            add("dur", f"Video is at least {rules['min_duration']:g} seconds", "manual", "Couldn't read the video length.")
+        else:
+            add("dur", f"Video is at least {rules['min_duration']:g} seconds", "pass" if dur >= rules["min_duration"] else "fail", f"It is {dur:.1f}s.")
+    if rules["no_collab"]:
+        posts = job.get("platform_posts") or {}
+        collab = ((posts.get("instagram") or {}).get("collab") or "").strip() if isinstance(posts.get("instagram"), dict) else ""
+        default_collab = (app_settings().get("ig_collaborators") or "").strip()
+        bad = collab or default_collab
+        add("collab", "No collab post", "fail" if bad else "pass", f"Instagram collaborators are set ({bad})." if bad else "")
+    tags = _camp_hashtags(c)
+    if tags:
+        cap = " ".join(str(v.get("caption") or v.get("text") or v.get("description") or "") for v in (job.get("platform_posts") or {}).values() if isinstance(v, dict)).lower()
+        miss = [t for t in tags if t.lower() not in cap]
+        add("tags", "Campaign hashtags are in the captions", "fail" if miss else "pass", ("Missing: " + " ".join(miss)) if miss else "")
+    if rules["block_topics"]:
+        text = " ".join(str(x or "") for x in (meta.get("video_read"), job.get("transcript"), meta.get("title"), meta.get("description"))).lower()
+        hits = [k for k, ws in _TOPIC_WORDS.items() if any(w in text for w in ws)]
+        add("topics", "No violence, guns, police footage or under-18s",
+            "warn" if hits else "manual",
+            ("Worth a look, the description/transcript mentions: " + ", ".join(hits) + ". ") if hits else "Nothing flagged in the text, but watch the footage yourself before posting.")
+    if rules["source_max_age_hours"]:
+        add("age", f"Original post is less than {rules['source_max_age_hours']:g} hours old", "manual", "The app can't see when the original was posted. Check it, then post straight away.")
+    for r in rules["reminders"]:
+        add("rem", r, "manual", "")
+    return {"campaign": {"id": c["id"], "name": c["name"]}, "duration": dur, "items": items, "notes": rules["notes"]}
 
 
 def _camp_report(c):

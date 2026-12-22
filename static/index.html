@@ -696,7 +696,7 @@
 
     <div id="finishedPanel" class="panel">
       <form id="finishedForm">
-        <div style="font-size:13px;opacity:.75;line-height:1.5;margin-bottom:10px">Already edited this yourself? Upload the finished video and it goes straight to captions and posting. Nothing is added to it: no crop, captions, logo or watermark.</div>
+        <div style="font-size:13px;opacity:.75;line-height:1.5;margin-bottom:10px">Already edited this yourself? Upload the finished video and it goes straight to captions and posting. Nothing is added to it: no crop, captions, logo or watermark. If it is for a campaign, you can still add the campaign overlay afterwards (More options).</div>
         <label class="fileBtn" id="finDropLabel">
           <span id="finDropText">Upload your finished video <span style="opacity:.55;font-weight:400">or drag &amp; drop</span></span>
           <input type="file" id="finInput" accept="video/*" />
@@ -804,6 +804,18 @@
       <span>Campaign <small style="opacity:.6;font-weight:400">(adds its required hashtags to every platform)</small></span>
       <select id="campSel" class="ccSel" style="width:100%;margin-top:6px"><option value="">None</option></select>
       <div id="campBrief" style="font-size:12px;opacity:.65;margin-top:6px;white-space:pre-wrap"></div>
+    </div>
+
+    <div class="optRow" id="ovBlock" style="padding-top:12px;display:block">
+      <span>Campaign overlay video <small style="opacity:.6;font-weight:400">(the sponsor clip that starts at a set second and stays up; works on videos you edited here or uploaded finished)</small></span>
+      <div id="ovStatus" style="font-size:12.5px;opacity:.8;margin-top:6px"></div>
+      <div class="actionRow" style="margin-top:8px">
+        <button class="secondary" id="ovApply" type="button">Add campaign overlay</button>
+        <button class="secondary" id="ovRemove" type="button" style="display:none">Remove overlay</button>
+        <button class="secondary" id="ovCheck" type="button">Check against campaign rules</button>
+        <span class="saveState" id="ovMsg"></span>
+      </div>
+      <div id="ovOut" style="font-size:13px;line-height:1.55;margin-top:6px"></div>
     </div>
 
     <div class="optRow" style="padding-top:12px;display:block">
@@ -942,7 +954,7 @@
     document.getElementById("captionBox").value = data.caption || "";
     document.getElementById("angleBox").value = data.angle || document.getElementById("angleBox").value || "";
     updateCaptionCharCount();
-    fillCues(data.cues, data.captions_on); showSeen(data.video_read); document.getElementById('ccStyle').value = data.captions_style || 'classic'; document.getElementById('creditHandle').value = data.credit ? '@' + data.credit : ''; campSel.value = (data.campaign_id || ''); fillPolish(data.post, data.cover_ms); setJobWm(data.watermark); setJobCrop(data.crop); paidPromo.checked = !!data.paid_promo;
+    fillCues(data.cues, data.captions_on); showSeen(data.video_read); document.getElementById('ccStyle').value = data.captions_style || 'classic'; document.getElementById('creditHandle').value = data.credit ? '@' + data.credit : ''; campSel.value = (data.campaign_id || ''); fillPolish(data.post, data.cover_ms); setJobWm(data.watermark); setJobOverlay(data.overlay); setJobCrop(data.crop); paidPromo.checked = !!data.paid_promo;
     fillPosts(data.platform_posts);
     setSaveState("");
     if (typeof liveReset === "function") liveReset(data);
@@ -1502,8 +1514,60 @@
         const w = wmLib.find((x) => x.token === c.wm_token);
         if (w) { wmSaved.value = w.token; wmSaved.dispatchEvent(new Event("change")); wmApplyBtn.click(); }
       }
+      ovRefresh();
+      if (c && c.overlay_id && !(jobOverlay && jobOverlay.id === c.overlay_id) && confirm("Add this campaign's overlay video to the video now?")) ovApplyBtn.click();
     } catch (e) { alert("Couldn't set campaign: " + e.message); }
   });
+
+  // --- Campaign overlay video: add / remove / check against the campaign's rules ---
+  const ovApplyBtn = document.getElementById("ovApply"), ovRemoveBtn = document.getElementById("ovRemove"), ovCheckBtn = document.getElementById("ovCheck");
+  const ovStatus = document.getElementById("ovStatus"), ovMsg = document.getElementById("ovMsg"), ovOut = document.getElementById("ovOut");
+  let jobOverlay = null;
+  function ovRefresh() {
+    const c = campaigns.find((x) => x.id === campSel.value);
+    if (jobOverlay && jobOverlay.id) {
+      const cf = jobOverlay.cfg || {};
+      ovStatus.textContent = "On this video: starts at " + (cf.start != null ? cf.start : 3) + "s" + (cf.loop ? ", stays up until the end." : ".");
+    } else if (c && c.overlay_id) ovStatus.textContent = "This campaign has an overlay video. It isn't on this video yet.";
+    else if (c) ovStatus.textContent = "This campaign has no overlay video yet. Add one in Campaigns.";
+    else ovStatus.textContent = "Pick a campaign above to use its overlay video.";
+    ovApplyBtn.style.display = (c && c.overlay_id) ? "" : "none";
+    ovApplyBtn.textContent = (jobOverlay && jobOverlay.id) ? "Re-apply campaign overlay" : "Add campaign overlay";
+    ovRemoveBtn.style.display = (jobOverlay && jobOverlay.id) ? "" : "none";
+    ovCheckBtn.style.display = c ? "" : "none";
+  }
+  function setJobOverlay(o) { jobOverlay = o || null; ovOut.innerHTML = ""; ovRefresh(); }
+  async function ovSend(body, busy) {
+    if (!currentJobId) return;
+    [ovApplyBtn, ovRemoveBtn].forEach((b) => (b.disabled = true)); ovMsg.textContent = busy;
+    try {
+      const r = await fetch(`/jobs/${currentJobId}/overlay`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.detail || "Couldn't update the overlay.");
+      await pollJob(currentJobId);
+      ovMsg.textContent = "";
+      if (!body.remove) ovCheckBtn.click();
+    } catch (e) { ovMsg.textContent = e.message; }
+    finally { [ovApplyBtn, ovRemoveBtn].forEach((b) => (b.disabled = false)); }
+  }
+  ovApplyBtn.addEventListener("click", () => ovSend({ campaign_id: campSel.value }, "Adding the overlay (about a minute)..."));
+  ovRemoveBtn.addEventListener("click", () => ovSend({ remove: true }, "Removing the overlay..."));
+  ovCheckBtn.addEventListener("click", async () => {
+    if (!currentJobId) return;
+    ovMsg.textContent = "Checking..."; ovOut.innerHTML = "";
+    try {
+      const r = await fetch(`/jobs/${currentJobId}/campaign-check`); const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "Couldn't check.");
+      const ic = { pass: "✅", warn: "⚠️", fail: "❌", manual: "🔎" };
+      const esc = (t) => String(t == null ? "" : t).replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
+      const bad = (d.items || []).filter((i) => i.status === "fail").length;
+      ovOut.innerHTML = (d.items || []).map((i) => '<div style="margin:3px 0">' + ic[i.status] + " <b>" + esc(i.label) + "</b>" + (i.detail ? ' <span style="opacity:.7">' + esc(i.detail) + "</span>" : "") + "</div>").join("") +
+        (d.notes ? '<div style="opacity:.65;margin-top:6px">' + esc(d.notes) + "</div>" : "") +
+        '<div style="opacity:.65;margin-top:6px">✅ checked &nbsp; ⚠️ look at this &nbsp; ❌ fix before posting &nbsp; 🔎 you need to confirm</div>';
+      ovMsg.textContent = bad ? bad + " thing" + (bad > 1 ? "s" : "") + " to fix" : "";
+    } catch (e) { ovMsg.textContent = e.message; }
+  });
+  ovRefresh();
   const trimS = document.getElementById("trimS"), trimE = document.getElementById("trimE"), polSil = document.getElementById("polSil"), polLoud = document.getElementById("polLoud"), polMsg = document.getElementById("polMsg");
   let musicTok = "";
   const musicInfo = document.getElementById("musicInfo"), musicVol = document.getElementById("musicVol"), musicVolRow = document.getElementById("musicVolRow");
@@ -2627,7 +2691,7 @@
       document.getElementById("captionBox").value = e.posting_caption || "";
       document.getElementById("angleBox").value = (e.meta && e.meta.angle) || "";
       updateCaptionCharCount();
-      fillCues(e.cues, e.captions_on); showSeen(e.video_read); document.getElementById('ccStyle').value = e.captions_style || 'classic'; document.getElementById('creditHandle').value = e.credit ? '@' + e.credit : ''; campSel.value = (e.campaign_id || ''); fillPolish(e.post, e.cover_ms); setJobWm(e.watermark); setJobCrop(e.crop); paidPromo.checked = !!e.paid_promo;
+      fillCues(e.cues, e.captions_on); showSeen(e.video_read); document.getElementById('ccStyle').value = e.captions_style || 'classic'; document.getElementById('creditHandle').value = e.credit ? '@' + e.credit : ''; campSel.value = (e.campaign_id || ''); fillPolish(e.post, e.cover_ms); setJobWm(e.watermark); setJobOverlay(e.overlay); setJobCrop(e.crop); paidPromo.checked = !!e.paid_promo;
       fillPosts(e.platform_posts);
       setSaveState("");
       setResult(true); autoGrowAll();

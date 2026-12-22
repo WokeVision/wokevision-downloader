@@ -176,6 +176,20 @@ def init_db():
                     created_at TIMESTAMPTZ DEFAULT now()
                 )
             """)
+            # Campaign overlay videos (sponsor pop-ups etc). Files live in storage as ov_<id>.mov / ov_<id>.m4a.
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS campaign_overlays (
+                    id TEXT PRIMARY KEY,
+                    name TEXT,
+                    status TEXT DEFAULT 'processing',
+                    error TEXT DEFAULT '',
+                    meta TEXT DEFAULT '{}',
+                    created_at TIMESTAMPTZ DEFAULT now()
+                )
+            """)
+            cur.execute("ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS overlay_id TEXT DEFAULT ''")
+            cur.execute("ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS overlay_cfg TEXT DEFAULT ''")
+            cur.execute("ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS rules TEXT DEFAULT ''")
             # Editor jobs: just enough to tell the page what happened to a job
             # after a server restart (the live progress itself stays in memory).
             cur.execute("""
@@ -797,7 +811,55 @@ def profile_save(platform: str, data: dict):
 
 # --- Campaigns -------------------------------------------------------------------
 
-_CAMP_COLS = ("name", "sponsor", "brief", "hashtags", "wm_token", "wm_pos")
+_CAMP_COLS = ("name", "sponsor", "brief", "hashtags", "wm_token", "wm_pos", "overlay_id", "overlay_cfg", "rules")
+
+
+def overlay_save(oid: str, name: str, status: str, meta: dict = None, error: str = ""):
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""INSERT INTO campaign_overlays (id, name, status, meta, error) VALUES (%s,%s,%s,%s,%s)
+                           ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, status = EXCLUDED.status,
+                           meta = EXCLUDED.meta, error = EXCLUDED.error""",
+                        (oid, name, status, json.dumps(meta or {}), error or ""))
+
+
+def overlay_get(oid: str):
+    if not configured() or not oid:
+        return None
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT * FROM campaign_overlays WHERE id = %s", (oid,))
+            r = cur.fetchone()
+    if not r:
+        return None
+    r = dict(r)
+    try:
+        r["meta"] = json.loads(r.get("meta") or "{}")
+    except ValueError:
+        r["meta"] = {}
+    return r
+
+
+def overlay_list():
+    if not configured():
+        return []
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT * FROM campaign_overlays ORDER BY created_at DESC LIMIT 200")
+            rows = [dict(r) for r in cur.fetchall()]
+    for r in rows:
+        try:
+            r["meta"] = json.loads(r.get("meta") or "{}")
+        except ValueError:
+            r["meta"] = {}
+    return rows
+
+
+def overlay_delete(oid: str):
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaigns SET overlay_id = '' WHERE overlay_id = %s", (oid,))
+            cur.execute("DELETE FROM campaign_overlays WHERE id = %s", (oid,))
 
 
 def camp_list():

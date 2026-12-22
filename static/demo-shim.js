@@ -54,7 +54,8 @@
       PLATS.slice(0, 4).forEach(function (p) { S.schedule.push({ id: uid(), history_id: h.id, platform: p[0], label: p[1], run_at: iso(NOW - (k + 1) * 14 * H), status: "done", error: "", post_url: "#", title: h.title, on_screen_caption: h.on_screen_caption, video_url: CLIP }); });
     });
     S.schedule.push({ id: uid(), history_id: S.history[2].id, platform: "tiktok", label: "TikTok", run_at: iso(NOW + 30 * H), status: "error", error: "TikTok needs you to re-connect the account (demo example of a failed post)", post_url: "", title: S.history[2].title, on_screen_caption: S.history[2].on_screen_caption, video_url: CLIP });
-    S.campaigns = [{ id: "c1" + uid().slice(0, 8), name: "Summer brand deal (sample)", sponsor: "Example Sponsor Ltd", brief: "Mention the product naturally, show it in the first 3 seconds, include the discount code in the caption.", hashtags: "#ad #sponsored", wm_token: "", wm_pos: "right", posts: 6, share_token: "demo" }];
+    S.campaigns = [{ id: "c1" + uid().slice(0, 8), name: "Summer brand deal (sample)", sponsor: "Example Sponsor Ltd", brief: "Mention the product naturally, show it in the first 3 seconds, include the discount code in the caption.", hashtags: "#ad #sponsored", wm_token: "", wm_pos: "right", posts: 6, share_token: "demo", overlay_id: "demoov1", overlay_cfg: { start: 3, mode: "top_of_video", width_pct: 0.96, y_pct: 21, loop: true, sound: "first" }, rules: { min_duration: 10, overlay_start: 3, source_max_age_hours: 3, no_collab: true, block_topics: true, reminders: ["Page reaches a tier 1 audience", "Engagement rate is at least 0.5%", "More than 60% of views come from a male audience", "Only adults (18+) in the video", "No botting"], notes: "Overlay must be visible, central and near the top." } }];
+    S.overlays = [{ id: "demoov1", name: "Sponsor notification (sample)", status: "ready", error: "", dur: 10, has_audio: true, has_alpha: true, loops: true }];
     S.ideas = [{ id: uid(), url: "https://example.com/video/parking-fails", note: "Compilation: worst parking jobs of the year", created_at: iso(NOW - 3 * D) }, { id: uid(), url: "https://example.com/video/bus-chat", note: "Series: 'Overheard on the bus'", created_at: iso(NOW - 2 * D) }, { id: uid(), url: "https://example.com/video/pub-quiz", note: "Reaction to the viral pub quiz clip", created_at: iso(NOW - D) }];
     S.clipHist = [{ id: "clipdemo1", title: "Full match-day podcast, episode 41", status: "done", clip_count: 6, created_at: iso(NOW - 2 * D) }, { id: "clipdemo2", title: "Two-hour pub quiz livestream", status: "done", clip_count: 6, created_at: iso(NOW - 5 * D) }];
     S.clipJobs = {}; S.watch = [{ id: "w1", url: "https://example.com/channel/banter-daily", title: "Latest episode (sample)" }];
@@ -120,7 +121,7 @@
   }
   function jobResult(id) {
     var j = S.jobs[id]; if (!j) return null;
-    return { platform_posts: j.posts, video_url: CLIP, staged_url: CLIP, caption_adj: j.adj || {}, on_screen_caption: j.on_screen, caption: j.core, download_method: "demo", angle: j.angle || "", video_read: "A short, funny British street moment with a surprise at the end.", cues: j.cues, captions_on: true, paid_promo: false, captions_style: "classic", credit: "@sample_creator", campaign_id: j.campaign || "", post: {}, cover_ms: 800, finished_edit: false, warnings: [], watermark: null };
+    return { platform_posts: j.posts, video_url: CLIP, staged_url: CLIP, caption_adj: j.adj || {}, overlay: j.overlay || null, on_screen_caption: j.on_screen, caption: j.core, download_method: "demo", angle: j.angle || "", video_read: "A short, funny British street moment with a surprise at the end.", cues: j.cues, captions_on: true, paid_promo: false, captions_style: "classic", credit: "@sample_creator", campaign_id: j.campaign || "", post: {}, cover_ms: 800, finished_edit: false, warnings: [], watermark: null };
   }
   function jobStatus(id) {
     var j = S.jobs[id];
@@ -182,6 +183,9 @@
       if (p === "/api/comments/platforms") return J({ platforms: PLATS.map(function (x) { return { id: x[0], connected: true, available: x[0] !== "tiktok" }; }) });
       if (p === "/api/comments") return J(commentsFor(q));
       if (p === "/api/bio") return J(bioData());
+      if (p === "/api/overlays") return J({ items: S.overlays || [] });
+      if ((m = p.match(/^\/api\/overlays\/([^/]+)$/))) { var ovr = (S.overlays || []).filter(function (x) { return x.id === m[1]; })[0]; return ovr ? J(ovr) : J({ detail: "Unknown overlay." }, 404); }
+      if ((m = p.match(/^\/jobs\/([^/]+)\/campaign-check$/))) return J(demoCheck(m[1]));
       if (p === "/api/clips") return J({ history: S.clipHist });
       if ((m = p.match(/^\/api\/clip\/([^/]+)$/))) {
         var cj = S.clipJobs[m[1]], el3 = cj ? (Date.now() - cj.started) / 1000 : 99;
@@ -202,6 +206,8 @@
     if ((m = p.match(/^\/jobs\/([^/]+)\/(.+)$/))) {
       var jj = S.jobs[m[1]]; if (!jj) return J({ ok: true });
       var act = m[2];
+      if (act === "campaign") { var cm = S.campaigns.filter(function (x) { return x.id === b.campaign_id; })[0]; jj.campaign = cm ? cm.id : ""; if (cm) { var tg = (cm.hashtags || "").split(/\s+/).filter(Boolean).join(" "); Object.keys(jj.posts).forEach(function (k) { var o = jj.posts[k]; ["caption", "text", "description"].some(function (f) { if (typeof o[f] === "string" && o[f].trim()) { if (o[f].indexOf(cm.hashtags.split(" ")[0]) < 0) o[f] += "\n\n" + tg; return true; } return false; }); }); } save(); return J({ platform_posts: jj.posts, campaign: cm || null }); }
+      if (act === "overlay") { if (b.remove) delete jj.overlay; else { var cc = S.campaigns.filter(function (x) { return x.id === b.campaign_id; })[0] || S.campaigns[0]; jj.overlay = { id: cc.overlay_id || "demoov1", cfg: cc.overlay_cfg || { start: 3, loop: true } }; jj.campaign = cc.id; } jj.busy = Date.now() + 3500; save(); return J({ ok: true }); }
       if (act === "regenerate-caption") { jj.on_screen = pick(CAPS); jj.busy = Date.now() + 1800; }
       else if (act === "regenerate-video") { jj.busy = Date.now() + 2500; }
       else if (act === "set-on-screen-caption") { jj.on_screen = b.on_screen_caption; if (b.dx != null) jj.adj = { dx: b.dx, dy: b.dy, scale: b.scale }; jj.busy = Date.now() + 1800; }
@@ -252,12 +258,29 @@
     if (p === "/api/notify-test") return J({ ok: true });
     if (p === "/api/backup/run") return J({ ok: true });
     if (p === "/api/translate") return J({ text: b.text || "" });
+    if (p === "/api/overlays/upload" || p === "/api/overlays/from-key") { var oid = "ov" + uid().slice(0, 8); S.overlays = S.overlays || []; S.overlays.unshift({ id: oid, name: "Your overlay video", status: "ready", error: "", dur: 10, has_audio: true, has_alpha: true, loops: true }); save(); return J({ id: oid }); }
+    if ((m = p.match(/^\/api\/overlays\/([^/]+)\/preview$/))) return J({ url: "/static/assets/demo/overlay-preview.mp4" });
+    if ((m = p.match(/^\/api\/overlays\/([^/]+)$/)) && method === "DELETE") { S.overlays = (S.overlays || []).filter(function (x) { return x.id !== m[1]; }); save(); return J({ ok: true }); }
     if (p === "/api/clip") { var cid = "clip" + uid().slice(0, 6); S.clipJobs[cid] = { started: Date.now(), jobs: {} }; S.clipHist.unshift({ id: cid, title: "Your clip session (sample)", status: "done", clip_count: 6, created_at: iso(Date.now()) }); save(); return J({ clip_id: cid }); }
     if ((m = p.match(/^\/api\/clip\/([^/]+)\/edit$/))) { var nj = newJob(); return J({ job_id: nj }); }
     if (/^\/api\/clip-watch/.test(p)) { if (method === "DELETE") S.watch = []; else S.watch = (S.watch || []).concat([{ id: uid(), url: b.url || "", title: "Latest episode (sample)" }]); save(); return J({ ok: true }); }
     if (/^\/api\/clip/.test(p)) return J({ ok: true });
     console.warn("[demo] unhandled", method, p);
     return J({ ok: true });
+  }
+  function demoCheck(id) {
+    var j = S.jobs[id] || {}, c = S.campaigns.filter(function (x) { return x.id === j.campaign; })[0];
+    if (!c) return { campaign: null, items: [] };
+    var on = !!j.overlay, it = [];
+    it.push({ key: "overlay", label: "Campaign overlay is on the video", status: on ? "pass" : "fail", detail: on ? "Starts at 3s." : 'Not added yet. Press "Add campaign overlay".' });
+    if (on) { it.push({ key: "start", label: "Overlay appears at the 3-second mark", status: "pass", detail: "" }); it.push({ key: "full", label: "Overlay stays visible until the end", status: "pass", detail: "" }); it.push({ key: "place", label: "Overlay is central and near the top (not too high)", status: "pass", detail: "Centred: yes. Sits 21% down from the top of the screen." }); }
+    it.push({ key: "dur", label: "Video is at least 10 seconds", status: "pass", detail: "It is 24.0s." });
+    it.push({ key: "collab", label: "No collab post", status: "pass", detail: "" });
+    it.push({ key: "tags", label: "Campaign hashtags are in the captions", status: "pass", detail: "" });
+    it.push({ key: "topics", label: "No violence, guns, police footage or under-18s", status: "manual", detail: "Nothing flagged in the text, but watch the footage yourself before posting." });
+    it.push({ key: "age", label: "Original post is less than 3 hours old", status: "manual", detail: "The app can't see when the original was posted. Check it, then post straight away." });
+    c.rules.reminders.forEach(function (r) { it.push({ key: "rem", label: r, status: "manual", detail: "" }); });
+    return { campaign: { id: c.id, name: c.name }, duration: 24, items: it, notes: c.rules.notes };
   }
   function commentsFor(q) {
     var items = [], names = ["sample_fan", "banter_lad", "chippy_queen", "matchday_mike", "pubquiz_pete", "gran_gran"], txt = ["Absolutely brilliant 😂", "Mate, I can't breathe", "Where was this filmed??", "Needs a part 2", "This is why I follow you", "Sent this to the whole group chat", "Not gonna lie, that ending 💀", "First! 🥇"];

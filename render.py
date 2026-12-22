@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import uuid
@@ -709,3 +710,212 @@ def _mix_music(path: str, music: str, vol: float) -> None:
             os.remove(tmp)
         raise RuntimeError("Couldn't add the music: " + (r.stderr or "")[-300:])
     os.replace(tmp, path)
+
+
+# --- Campaign overlay video -------------------------------------------------------------
+# Sponsor clips ("notification" pop-ups, animated logos) that sit on top of the finished
+# edit: start at a chosen second, hold for the whole video (looping the steady part), and
+# optionally play their sound once. Works with alpha videos (ProRes 4444 / WebM / MOV)
+# and with plain videos on a black background (the black is keyed out).
+
+OV_FPS = 30
+OV_MAX_W = 720            # stored overlays are downsized to the canvas width
+_ALPHA_FMTS = ("yuva", "rgba", "argba", "bgra", "abgr", "gbrap", "ya8", "ya16", "argb")
+
+
+def _ov_pre(has_alpha: bool) -> str:
+    return "format=rgba" if has_alpha else "format=rgba,colorkey=0x000000:0.14:0.08"
+
+
+def probe_overlay(path: str) -> dict:
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                        "stream=codec_type,width,height,pix_fmt,r_frame_rate:format=duration",
+                        "-of", "json", path], capture_output=True, text=True, timeout=60)
+    try:
+        j = json.loads(r.stdout or "{}")
+    except ValueError:
+        j = {}
+    v = next((s for s in j.get("streams", []) if s.get("codec_type") == "video" and s.get("width")), None)
+    if not v:
+        raise RuntimeError("That file doesn't contain a video track.")
+    pf = (v.get("pix_fmt") or "").lower()
+    return {
+        "w": int(v["width"]), "h": int(v["height"]), "pix_fmt": pf,
+        "has_alpha": pf.startswith(("yuva", "rgba", "bgra", "argb", "abgr", "gbrap", "ya8", "ya16", "pal8")) and pf != "pal8",
+        "has_audio": any(s.get("codec_type") == "audio" for s in j.get("streams", [])),
+        "dur": float((j.get("format") or {}).get("duration") or 0),
+    }
+
+
+def _alpha_scan(path: str, has_alpha: bool):
+    """(union bbox [x0,y0,x1,y1] of everything visible, [(t, alpha_avg)...]) on a 1/4-size copy."""
+    vf = f"{_ov_pre(has_alpha)},alphaextract,format=gray,scale=iw/4:ih/4:flags=area"
+    box = subprocess.run(["ffmpeg", "-v", "info", "-i", path, "-an", "-vf", vf + ",cropdetect=limit=0.03:round=2:reset=0", "-f", "null", "-"],
+                         capture_output=True, text=True, timeout=300).stderr
+    xs0, ys0, xs1, ys1 = [], [], [], []
+    for m in re.finditer(r"crop=(\d+):(\d+):(\d+):(\d+)", box):
+        w, h, x, y = map(int, m.groups())
+        if w > 0 and h > 0:
+            xs0.append(x); ys0.append(y); xs1.append(x + w); ys1.append(y + h)
+    bbox = [min(xs0) * 4, min(ys0) * 4, max(xs1) * 4, max(ys1) * 4] if xs0 else None
+    prof = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-an", "-vf",
+                           vf + ",signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-", "-f", "null", "-"],
+                          capture_output=True, text=True, timeout=300).stdout
+    vals = [float(x) for x in re.findall(r"YAVG=([\d.]+)", prof)]
+    return bbox, vals
+
+
+def prepare_overlay(src: str, out_video: str, out_audio: str):
+    """Turns an uploaded overlay into: a small cropped PNG-in-MOV with alpha (out_video), an
+    optional AAC track (out_audio), and the numbers needed to place/loop it. Returns the meta dict."""
+    info = probe_overlay(src)
+    if info["dur"] < 0.5:
+        raise RuntimeError("That clip is too short to use as an overlay.")
+    bbox, vals = _alpha_scan(src, info["has_alpha"])
+    if not bbox:
+        raise RuntimeError("Nothing visible was found in that video. Use a video with a transparent background, or the same clip on a plain black background.")
+    x0, y0, x1, y1 = bbox
+    x0, y0 = max(0, x0 - 2), max(0, y0 - 2)
+    x1, y1 = min(info["w"], x1 + 2), min(info["h"], y1 + 2)
+    cw, ch = (x1 - x0) // 2 * 2, (y1 - y0) // 2 * 2
+    sc = min(1.0, OV_MAX_W / float(info["w"]))
+    ow, oh = max(2, round(cw * sc) // 2 * 2), max(2, round(ch * sc) // 2 * 2)
+    vf = f"{_ov_pre(info['has_alpha'])},crop={cw}:{ch}:{x0}:{y0},scale={ow}:{oh}:flags=lanczos,fps={OV_FPS}"
+    r = subprocess.run(["ffmpeg", "-y", "-i", src, "-an", "-vf", vf, "-c:v", "png", "-pix_fmt", "rgba", out_video],
+                       capture_output=True, text=True, timeout=900)
+    if r.returncode != 0 or not os.path.exists(out_video):
+        raise RuntimeError("Couldn't read that overlay video: " + r.stderr[-300:])
+    has_audio = False
+    if info["has_audio"]:
+        ra = subprocess.run(["ffmpeg", "-y", "-i", src, "-vn", "-c:a", "aac", "-b:a", "160k", out_audio],
+                            capture_output=True, text=True, timeout=300)
+        has_audio = ra.returncode == 0 and os.path.exists(out_audio) and os.path.getsize(out_audio) > 1000
+    # steady part = the longest run of frames where the picture is fully "in" (alpha about at its peak)
+    fdur = 1.0 / OV_FPS
+    ls = le = None
+    if vals:
+        peak = max(vals)
+        step = info["dur"] / max(1, len(vals))
+        best, cur = (0, 0), None
+        for i, v in enumerate(vals + [0.0]):
+            if v >= 0.92 * peak and peak > 0:
+                cur = i if cur is None else cur
+            elif cur is not None:
+                if i - cur > best[1] - best[0]:
+                    best = (cur, i)
+                cur = None
+        if best[1] - best[0] >= 1.2 / step:
+            ls, le = round(best[0] * step + 0.15, 2), round(best[1] * step - 0.15, 2)
+    return {
+        "w": ow, "h": oh, "src_w": info["w"], "src_h": info["h"], "x_off": round(x0 * sc), "y_off": round(y0 * sc),
+        "dur": round(info["dur"], 2), "fps": OV_FPS, "has_alpha": info["has_alpha"], "has_audio": has_audio,
+        "loop_start": ls, "loop_end": le, "frame": fdur,
+    }
+
+
+OV_DEFAULT_CFG = {"start": 3.0, "mode": "top_of_video", "width_pct": 0.96, "y_pct": round((VIDEO_Y + 14) / CANVAS_H * 100, 1),
+                  "loop": True, "sound": "first", "volume": 1.0}
+
+
+def clean_overlay_cfg(cfg) -> dict:
+    c = dict(OV_DEFAULT_CFG)
+    try:
+        c.update({k: v for k, v in (cfg or {}).items() if k in OV_DEFAULT_CFG})
+        c["start"] = round(max(0.0, min(60.0, float(c["start"]))), 2)
+        c["width_pct"] = max(0.3, min(1.2, float(c["width_pct"])))
+        c["y_pct"] = max(0.0, min(95.0, float(c["y_pct"])))
+        c["volume"] = max(0.0, min(2.0, float(c["volume"])))
+    except (TypeError, ValueError):
+        c = dict(OV_DEFAULT_CFG)
+    c["mode"] = c["mode"] if c["mode"] in ("top_of_video", "as_designed", "custom") else "top_of_video"
+    c["sound"] = c["sound"] if c["sound"] in ("first", "off") else "first"
+    c["loop"] = bool(c["loop"])
+    return c
+
+
+def overlay_geometry(meta: dict, cfg: dict):
+    """(width, x, y) of the overlay on the 720x1280 canvas."""
+    if cfg["mode"] == "as_designed":
+        k = CANVAS_W / float(meta["src_w"])
+        # stored overlays were downsized: x_off/y_off are in stored pixels
+        s = float(meta["src_w"]) / min(float(meta["src_w"]), OV_MAX_W)
+        w = round(meta["w"] * s * k)
+        return w, round(meta["x_off"] * s * k), round(meta["y_off"] * s * k)
+    w = round(VIDEO_W * cfg["width_pct"])
+    x = VIDEO_X + round((VIDEO_W - w) / 2)
+    y = round((VIDEO_Y + 14) if cfg["mode"] == "top_of_video" else cfg["y_pct"] / 100.0 * CANVAS_H)
+    return w, max(0, min(CANVAS_W - w, x)), max(0, y)
+
+
+def apply_overlay(base_path: str, output_path: str, ov_video: str, ov_audio, meta: dict, cfg: dict, progress_cb=None):
+    """Composites the overlay onto base_path. The overlay starts at cfg.start; with cfg.loop it plays its
+    intro once, then repeats its steady part until the video ends."""
+    cfg = clean_overlay_cfg(cfg)
+    dur = _probe_duration(base_path) or 0
+    w, x, y = overlay_geometry(meta, cfg)
+    # Geometry is worked out on the 720x1280 editor canvas; scale it to whatever size this video really is
+    # (finished edits you upload yourself can be 1080x1920 etc.).
+    try:
+        pr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+                             "-of", "csv=p=0:s=x", base_path], capture_output=True, text=True, timeout=30)
+        bw, bh = [int(v) for v in pr.stdout.strip().split("x")[:2]]
+    except Exception:
+        bw, bh = CANVAS_W, CANVAS_H
+    if (bw, bh) != (CANVAS_W, CANVAS_H):
+        w, x, y = round(w * bw / CANVAS_W), round(x * bw / CANVAS_W), round(y * bh / CANVAS_H)
+    start = cfg["start"]
+    ls, le = meta.get("loop_start"), meta.get("loop_end")
+    f = [f"[1:v]format=rgba,scale={w}:-2:flags=lanczos,fps={OV_FPS}"]
+    if cfg["loop"] and ls is not None and le is not None and le > ls:
+        n = int((le - ls) * OV_FPS) + 2
+        f = [f[0] + ",split=2[oa][ob]",
+             f"[oa]trim=start=0:end={ls:.3f},setpts=PTS-STARTPTS+{start:.3f}/TB[oi]",
+             f"[ob]trim=start={ls:.3f}:end={le:.3f},setpts=PTS-STARTPTS,loop=loop=-1:size={n}:start=0,setpts=N/({OV_FPS}*TB)+{start + ls:.3f}/TB[ol]",
+             f"[0:v][oi]overlay={x}:{y}:eof_action=pass:format=auto[m1]",
+             f"[m1][ol]overlay={x}:{y}:eof_action=repeat:format=auto[vout]"]
+    elif cfg["loop"]:
+        # no steady part found: loop the whole clip
+        n = int(meta["dur"] * OV_FPS) + 2
+        f = [f[0] + f",loop=loop=-1:size={n}:start=0,setpts=N/({OV_FPS}*TB)+{start:.3f}/TB[ol]",
+             f"[0:v][ol]overlay={x}:{y}:eof_action=repeat:format=auto[vout]"]
+    else:
+        f = [f[0] + f",setpts=PTS-STARTPTS+{start:.3f}/TB[oi]", f"[0:v][oi]overlay={x}:{y}:eof_action=pass:format=auto[vout]"]
+    inputs = ["-i", base_path, "-i", ov_video]
+    maps = ["-map", "[vout]"]
+    use_audio = bool(cfg["sound"] == "first" and ov_audio and os.path.exists(ov_audio) and meta.get("has_audio"))
+    if use_audio:
+        inputs += ["-i", ov_audio]
+        ms = int(start * 1000)
+        f.append(f"[2:a]adelay={ms}|{ms},volume={cfg['volume']:.2f}[oa2]")
+        if _has_audio(base_path):
+            f.append("[0:a][oa2]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]")
+        else:
+            f.append("[oa2]apad[aout]")
+        maps += ["-map", "[aout]"]
+    elif _has_audio(base_path):
+        maps += ["-map", "0:a?"]
+    cmd = ["ffmpeg", "-y", *inputs, "-filter_complex", ";".join(f), *maps,
+           "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-profile:v", "high",
+           "-c:a", "aac", "-movflags", "+faststart"]
+    if dur:
+        cmd += ["-t", f"{dur:.3f}"]
+    cmd += ["-nostats", "-progress", "pipe:1", output_path]
+    _run_ffmpeg(cmd, progress_cb, dur or None)
+
+
+def render_overlay_preview(output_path: str, ov_video: str, ov_audio, meta: dict, cfg: dict, seconds: float = 14.0):
+    """A short sample on the real canvas layout (white page, video box) so placement can be judged."""
+    base = f"{output_path}.base.mp4"
+    try:
+        r = subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i", f"color=white:s={CANVAS_W}x{CANVAS_H}:r=30:d={seconds}",
+                            "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+                            "-vf", f"drawbox=x={VIDEO_X}:y={VIDEO_Y}:w={VIDEO_W}:h={VIDEO_H}:color=0x1b1f27:t=fill,"
+                                   f"drawbox=x={VIDEO_X}:y={VIDEO_Y + VIDEO_H + 40}:w={VIDEO_W}:h=60:color=0xe5e7eb:t=fill",
+                            "-t", str(seconds), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", base],
+                           capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr[-300:])
+        apply_overlay(base, output_path, ov_video, ov_audio, meta, cfg)
+    finally:
+        if os.path.exists(base):
+            os.remove(base)
